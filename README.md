@@ -9,11 +9,15 @@ There are two ways to run it, and they don't do the same things:
 | Van + Shop inventories, search, stock levels, refill + "To check" lists, setup hiding, add/hide | Yes | Yes |
 | Packout bin blueprints (Bins tab): top-down Packout Deep Organizer (48-22-8432, 19.7 × 15.2 in, 7 in tall; 3 small + 3 large dividers make 4 small compartments in back and 4 large in front), split bins horizontally or vertically into 2–6 sections, combine or break bins, see which bins are low | Yes | Yes |
 | Works with no signal | Yes, once the page is open | Yes, after the first visit (service worker), and can be added to the home screen |
-| Sync between your phones | Yes | No, each phone keeps its own copy |
+| Sync between your phones | Yes | Yes, with GitHub sync turned on in More (otherwise each phone keeps its own copy) |
 | Crew can view the shop and send requests | Yes | No |
 | Van private, shop locked to the owner | Yes (Claude storage access rules) | Not applicable (nothing leaves the phone) |
 
 The sync, sharing and request features use Claude's built-in artifact storage (`window.claude`). That only exists when the page is opened from Claude. On any other website the app runs in **"this phone only"** mode automatically.
+
+### GitHub sync (website copy)
+
+In **More → GitHub sync**, enter a private repo (`owner/name`) and a fine-grained token with **Contents: Read and write** on that repo only. Van and Shop are then kept in `inventory.json` in that repo. Each phone pulls, merges item by item (newer stock change wins, details tracked separately, same rule as the snapshot merge), and writes the merged copy back. It syncs on open, when the app comes back to the front, and a few seconds after each change. The token is stored only on the phone.
 
 ### Carrying changes over from the Claude copy
 

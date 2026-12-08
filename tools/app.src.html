@@ -385,7 +385,7 @@ function queueWrite(path,data,op="update",base){
   const [c,id]=path.split("/");
   if(S.mode==="local"){
     if(op==="del")S.docs[c].delete(id);else if(op==="set")S.docs[c].set(id,deepMerge({},data));else S.docs[c].set(id,deepMerge(S.docs[c].get(id)||{},data));
-    S.itemsCache={};persistLocal();return;
+    S.itemsCache={};persistLocal();ghSoon();return;
   }
   const last=S.queue[S.queue.length-1];
   if(op==="update"&&last&&last.path===path&&last.op!=="del"&&!last.inflight){last.data=deepMerge(last.data,data);last.base=deepMerge(base||{},last.base||{})}
@@ -462,17 +462,17 @@ addEventListener("online",()=>{S.online=true;updateSync();if(wake){wake();wake=n
 let cacheT={};function cacheSoon(c){clearTimeout(cacheT[c]);cacheT[c]=setTimeout(()=>store.set("cache."+c,Object.fromEntries(S.remote[c])),1200)}
 
 /* ================= boot ================= */
-/* Changes copied over from the Claude-hosted copy. Merged once per snapshot into this phone's data;
-   for each item, whichever side changed it last wins (stock level and details tracked separately). */
-function applySnapshot(){
-  let snap=null;try{snap=JSON.parse(document.getElementById("snapshot").textContent)}catch(e){return}
-  if(!snap||!snap.id||store.get("snapApplied",null)===snap.id)return;
+/* Merge van/shop docs from another copy into this phone's data. For each item, whichever side changed it
+   last wins, with stock level and details tracked separately. Returns how many items changed. */
+function mergeIntoLocal(src){
   let changed=0;
-  for(const loc of LOCS){const docs=snap[loc]||{};
-    for(const docId in docs){const sd=docs[docId];const ld=S.docs[loc].get(docId);
-      if(docId==="meta"){S.docs[loc].set("meta",{...(ld||{}),setupDone:!!((ld&&ld.setupDone)||sd.setupDone)});continue}
+  for(const loc of LOCS){const docs=(src&&src[loc])||{};
+    for(const docId in docs){const sd=docs[docId];if(!sd)continue;const ld=S.docs[loc].get(docId);
+      if(docId==="meta"){const nm={...(ld||{}),...sd,...(ld||{}),setupDone:!!((ld&&ld.setupDone)||sd.setupDone)};
+        if(JSON.stringify(nm)!==JSON.stringify(ld||{})){S.docs[loc].set("meta",nm);changed++}continue}
       if(!ld){S.docs[loc].set(docId,deepMerge({},sd));changed+=Object.keys(sd.items||{}).length;continue}
       const out={...ld,items:{...(ld.items||{})}};
+      for(const k in sd)if(k!=="items"&&!(k in out))out[k]=sd[k];
       for(const id in (sd.items||{})){const si=sd.items[id],li=out.items[id];
         if(!si)continue;if(!li){out.items[id]={...si};changed++;continue}
         const m={...li};let c=false;
@@ -480,6 +480,56 @@ function applySnapshot(){
         if((si.dAt||0)>(li.dAt||0)){for(const f of DETAIL_F)if(f in si)m[f]=si[f];m.dAt=si.dAt;m.dDev=si.dDev;c=true}
         if(c){out.items[id]=m;changed++}}
       S.docs[loc].set(docId,out)}}
+  return changed;
+}
+
+/* GitHub sync for the website copy (outside Claude): van + shop are kept in one JSON file in a GitHub repo.
+   Each phone pulls, merges item by item (newer change wins), then writes the merged copy back. */
+const GH_FILE="inventory.json";
+const ghCfg=()=>store.get("gh",{repo:"",token:""});
+const ghOn=()=>{const g=ghCfg();return S.mode==="local"&&!!g.token&&/^[^\/\s]+\/[^\/\s]+$/.test(g.repo||"")};
+const ghRepoURL=()=>{const [o,r]=ghCfg().repo.split("/");return`https://api.github.com/repos/${encodeURIComponent(o)}/${encodeURIComponent(r)}`};
+const ghHdr=()=>({"Accept":"application/vnd.github+json","Authorization":"Bearer "+ghCfg().token,"X-GitHub-Api-Version":"2022-11-28"});
+const b64e=t=>btoa(unescape(encodeURIComponent(t)));const b64d=t=>decodeURIComponent(escape(atob(String(t).replace(/\s/g,""))));
+const ghErr=st=>st===401?"Token rejected, check it":st===403?"Token can't write to that repo":st===404?"Repo not found, check the name and the token's access":"GitHub error "+st;
+let ghBusy=false,ghTimer=null,ghAgain=false;
+async function ghFetchFile(){
+  const r=await fetch(`${ghRepoURL()}/contents/${GH_FILE}`,{headers:ghHdr(),cache:"no-store"});
+  if(r.status===404){const rr=await fetch(ghRepoURL(),{headers:ghHdr(),cache:"no-store"});if(!rr.ok)throw new Error(ghErr(rr.status));return{data:null,sha:null}}
+  if(!r.ok)throw new Error(ghErr(r.status));
+  const f=await r.json();return{data:JSON.parse(b64d(f.content||"")),sha:f.sha};
+}
+function localSnapshot(){const out={app:"asr-inventory",version:1,savedAt:Date.now()};for(const loc of LOCS)out[loc]=Object.fromEntries(S.docs[loc]);return out}
+async function ghSync(retry){
+  if(!ghOn())return{ok:false,msg:"Sync is off"};
+  if(ghBusy&&!retry){ghAgain=true;return{ok:true}}
+  ghBusy=true;
+  try{
+    const {data,sha}=await ghFetchFile();
+    if(data&&mergeIntoLocal(data)){S.itemsCache={};persistLocal();scheduleRender()}
+    const mine=localSnapshot();
+    const same=data&&LOCS.every(l=>JSON.stringify(data[l]||{})===JSON.stringify(mine[l]));
+    if(!same){
+      const body={message:"Inventory sync",content:b64e(JSON.stringify(mine))};if(sha)body.sha=sha;
+      const r=await fetch(`${ghRepoURL()}/contents/${GH_FILE}`,{method:"PUT",headers:{...ghHdr(),"Content-Type":"application/json"},body:JSON.stringify(body)});
+      if((r.status===409||r.status===422)&&!retry){ghBusy=false;return ghSync(true)}
+      if(!r.ok)throw new Error(ghErr(r.status));
+    }
+    S.lastSync=Date.now();store.set("lastSync",S.lastSync);S.online=true;store.set("ghErr","");
+    return{ok:true};
+  }catch(e){S.online=false;const msg=e&&e.message&&!/fetch/i.test(e.message)?e.message:"Couldn't reach GitHub";store.set("ghErr",msg);return{ok:false,msg}}
+  finally{ghBusy=false;updateSync();if(S.tab==="more")scheduleRender();if(ghAgain){ghAgain=false;ghSoon(500)}}
+}
+function ghSoon(ms=3000){if(!ghOn())return;clearTimeout(ghTimer);ghTimer=setTimeout(()=>ghSync(),ms)}
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")ghSoon(200)});
+addEventListener("online",()=>ghSoon(200));
+
+/* Changes copied over from the Claude-hosted copy. Merged once per snapshot into this phone's data;
+   for each item, whichever side changed it last wins (stock level and details tracked separately). */
+function applySnapshot(){
+  let snap=null;try{snap=JSON.parse(document.getElementById("snapshot").textContent)}catch(e){return}
+  if(!snap||!snap.id||store.get("snapApplied",null)===snap.id)return;
+  const changed=mergeIntoLocal(snap);
   S.itemsCache={};persistLocal();store.set("snapApplied",snap.id);
   if(changed)setTimeout(()=>toast(`Brought in ${changed} change${changed===1?"":"s"} from the Claude copy`),400);
 }
@@ -514,6 +564,7 @@ async function boot(){
     if(!any){seedLocal();persistLocal()}
     applySnapshot();
     for(const col of COLS)S.loadedCols.add(col);
+    ghSoon(300);
   }else{for(const col of COLS)if(S.remote[col].size)S.loadedCols.add(col)}
   if(!S.role)S.role="viewer";
   renderAll();
@@ -542,7 +593,8 @@ function renderTabs(){
 }
 function updateSync(){
   const d=$("#syncDot"),t=$("#syncTxt");let cls="",txt="";
-  if(S.mode==="local")txt="This phone";
+  if(S.mode==="local"&&ghOn()){cls=ghBusy?"wait":store.get("ghErr","")?"off":S.lastSync?"ok":"wait";txt=ghBusy?"Saving":store.get("ghErr","")?"Not synced":"Synced"}
+  else if(S.mode==="local")txt="This phone";
   else if(S.mode==="loading")txt="…";
   else if(S.queue.length){cls=S.db&&S.online?"wait":"off";txt=S.db&&S.online?"Saving":"Offline · "+S.queue.length}
   else if(S.db&&S.online&&navigator.onLine){cls="ok";txt="Synced"}
@@ -666,7 +718,8 @@ function renderMore(){
   const hid=l=>items(l).filter(i=>i.hidden).length;
   V.innerHTML=`
   <div class="sec"><h2>Sync</h2>
-    <dl class="kv"><dt>Status</dt><dd>${S.mode==="local"?"Saved on this phone only":S.db&&S.online?"Online":"Offline"}</dd>
+    <dl class="kv"><dt>Status</dt><dd>${S.mode==="local"?(ghOn()?(store.get("ghErr","")?"Not synced: "+esc(store.get("ghErr","")):"Synced with GitHub"):"Saved on this phone only"):S.db&&S.online?"Online":"Offline"}</dd>
+    ${S.mode==="local"&&ghOn()?`<dt>Last synced</dt><dd>${S.lastSync?ago(S.lastSync):"Not yet"}</dd>`:""}
     ${shared?`<dt>Waiting to sync</dt><dd>${S.queue.length} change${S.queue.length===1?"":"s"}</dd><dt>Last synced</dt><dd>${S.lastSync?ago(S.lastSync):"Not yet"}</dd>`:""}</dl>
     <p>Search and stock changes work without signal. Changes are saved on this phone right away and sent when the connection comes back. Keep the page open, or open it once while you have signal, so the latest copy is on the phone.</p>
     ${shared&&S.queue.length?`<button class="btn" type="button" data-act="flush">Try to sync now</button>`:""}
@@ -681,7 +734,12 @@ function renderMore(){
     ${LOCS.map(l=>{const m=meta(l);return`<dl class="kv"><dt>${LOCNAME[l]}</dt><dd>${m.setupDone?`Done · ${visible(l).length} tracked, ${hid(l)} hidden`:`In progress · ${items(l).filter(i=>!i.hidden&&i.lvl).length} set`}</dd></dl>`}).join("")}
     <div class="btnrow"><button class="btn" type="button" data-act="openHidden">Hidden items in ${LOCNAME[loc]} (${hid(loc)})</button>${!meta(loc).setupDone?`<button class="btn pri" type="button" data-act="finishSetup">Finish ${LOCNAME[loc]} setup</button>`:""}</div>
   </div>
-  ${S.mode==="local"?`<div class="sec"><h2>This copy</h2><p>This copy is running outside Claude, so both inventories are saved on this phone only. Crew access, shop requests and sync between phones need the Claude-hosted version of this page.</p></div>`:`<div class="sec"><h2>Who can see what</h2>
+  ${S.mode==="local"?`<div class="sec"><h2>GitHub sync</h2><p>Keeps Van and Shop in <code>${GH_FILE}</code> in a private GitHub repo, so other devices (and Claude) see the same levels. Use a fine-grained token with <b>Contents: Read and write</b> on that repo only. The token stays on this phone.</p>
+    <div class="field"><label for="gh_repo">Repo</label><input id="gh_repo" value="${esc(ghCfg().repo||"")}" placeholder="Steiner007/asr-timesheet-data" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+    <div class="field"><label for="gh_token">Token</label><input id="gh_token" type="password" value="${esc(ghCfg().token||"")}" placeholder="github_pat_..." autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+    <div class="btnrow"><button class="btn pri" type="button" data-act="ghSave">Save and sync</button>${ghOn()?`<button class="btn" type="button" data-act="ghNow">Sync now</button>`:""}</div>
+    <p id="gh_msg">${ghOn()?(ghBusy?"Syncing…":store.get("ghErr","")?"⚠ "+esc(store.get("ghErr","")):S.lastSync?"✓ Synced":""):""}</p></div>
+    <div class="sec"><h2>This copy</h2><p>This copy is running outside Claude. Crew access and shop requests need the Claude-hosted version of this page.</p></div>`:`<div class="sec"><h2>Who can see what</h2>
     <p><b>Van:</b> only you. <b>Shop:</b> anyone you share this page with can search it and see levels, but only you can change it. They can send you requests from the Request tab.</p>
     <ol><li>Open the Share menu on this page in Claude.</li><li>Add each person by email. To send requests, they need <b>Editor</b> (coworkers on the same Team plan can be <b>Contributor</b>). Viewer can look but not send requests.</li><li>Don't turn on a public link. While one is on, invited people outside your account can only view.</li></ol>
     <p>Editor is a sharing level in Claude. The page's own rules still keep both inventories locked to you; Editors can only add requests.</p>
@@ -1077,6 +1135,11 @@ function onMainClick(e){
     case "openHidden":S.hiddenView=true;S.tab="stock";S.select=null;S.group=null;renderAll();scrollTo(0,0);return;
     case "exitHidden":S.hiddenView=false;S.select=null;renderAll();return;
     case "flush":flush();return;
+    case "ghSave":{const repo=$("#gh_repo").value.trim().replace(/^https?:\/\/github\.com\//i,"").replace(/\.git$/i,"").replace(/\/+$/,"");
+      store.set("gh",{repo,token:$("#gh_token").value.trim()});store.set("ghErr","");const m=$("#gh_msg");
+      if(!ghOn()){m.textContent=repo||$("#gh_token").value.trim()?"Enter both the repo (owner/name) and the token.":"Sync is off.";updateSync();return}
+      m.textContent="Syncing…";ghSync().then(r=>{const mm=$("#gh_msg");if(mm)mm.textContent=r.ok?"✓ Synced":"⚠ "+r.msg;toast(r.ok?"Synced with GitHub":"Sync failed: "+r.msg)});return}
+    case "ghNow":ghSync().then(r=>toast(r.ok?"Synced with GitHub":"Sync failed: "+r.msg));return;
     case "useAlt":case "okConf":{const cid=b.closest(".conf").dataset.cid;const c=S.conflicts.find(x=>x.cid===cid);
       if(act==="useAlt"&&c){const cur=findItem(c.loc,c.id);if(cur)writeItem(cur,{...c.alt});toast("Switched to the other value")}
       S.conflicts=S.conflicts.filter(x=>x.cid!==cid);store.set("conflicts",S.conflicts);scheduleRender();return}
